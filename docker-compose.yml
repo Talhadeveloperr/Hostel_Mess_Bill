@@ -1,8 +1,10 @@
 # docker-compose.yml
 # Run on the server with:  docker compose build && docker compose up -d
 #
-# Put the meal data at ./data/data.json (next to this file).
-# To update it, just replace that file - no restart needed, it is re-read on every request.
+# Put the data files in ./data (next to this file):
+#   data.json   - meal attendance  (/totals, /summary, /students)
+#   bills.json  - mess bills       (/messbill/{month}/{student}?pdf), see bills.example.json
+# To update them, just replace the file - no restart needed, they are re-read on every request.
 
 services:
   bill_app:
@@ -16,6 +18,7 @@ services:
 
     environment:
       DATA_FILE: /data/data.json
+      BILLS_FILE: /data/bills.json
       PORT: "3000"
 
     ports:

@@ -1,8 +1,12 @@
+mod messbill;
+mod pdf;
+
 use std::{env, fs};
 
 use axum::{
-    extract::State,
-    http::StatusCode,
+    extract::{Path, RawQuery, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -10,6 +14,14 @@ use serde_json::{json, Value};
 
 type ApiError = (StatusCode, String);
 type ApiResult = Result<Json<Value>, ApiError>;
+
+#[derive(Clone)]
+struct AppState {
+    /// Attendance data (`data.json`) used by /totals, /summary, /students.
+    data_file: String,
+    /// Mess bill data (`bills.json`) used by /messbill.
+    bills_file: String,
+}
 
 const MEALS: [&str; 3] = ["breakfast", "lunch", "dinner"];
 
@@ -77,8 +89,8 @@ async fn health() -> Json<Value> {
 }
 
 /// GET /totals — total units per meal from the data file.
-async fn totals(State(path): State<String>) -> ApiResult {
-    Ok(Json(totals_of(&load(&path)?)))
+async fn totals(State(st): State<AppState>) -> ApiResult {
+    Ok(Json(totals_of(&load(&st.data_file)?)))
 }
 
 /// POST /totals — same calculation on a JSON body of the same shape as data.json.
@@ -93,8 +105,8 @@ async fn totals_post(Json(data): Json<Value>) -> ApiResult {
 }
 
 /// GET /summary — the `summary` block of the data file.
-async fn summary(State(path): State<String>) -> ApiResult {
-    let data = load(&path)?;
+async fn summary(State(st): State<AppState>) -> ApiResult {
+    let data = load(&st.data_file)?;
     Ok(Json(json!({
         "date": data.get("date").cloned().unwrap_or(Value::Null),
         "totalStudents": data.get("totalStudents").cloned().unwrap_or(Value::Null),
@@ -103,15 +115,73 @@ async fn summary(State(path): State<String>) -> ApiResult {
 }
 
 /// GET /students — all student records.
-async fn students(State(path): State<String>) -> ApiResult {
-    let data = load(&path)?;
+async fn students(State(st): State<AppState>) -> ApiResult {
+    let data = load(&st.data_file)?;
     Ok(Json(Value::Array(students_of(&data).to_vec())))
+}
+
+/// GET /messbill/{month}/{student}        -> the bill as JSON
+/// GET /messbill/{month}/{student}?pdf    -> the bill as a PDF (3 copies on one page)
+///
+/// `month` is the label used in bills.json (e.g. NOV_26), `student` is the roll number.
+async fn messbill_bill(
+    State(st): State<AppState>,
+    Path((month, student)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    let text = fs::read_to_string(&st.bills_file).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("cannot read {}: {e}", st.bills_file),
+        )
+    })?;
+    let file: messbill::BillsFile = serde_json::from_str(&text).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("invalid JSON in {}: {e}", st.bills_file),
+        )
+    })?;
+
+    let bill = messbill::find_bill(&file, &month, &student).map_err(|e| match e {
+        messbill::LookupError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+        messbill::LookupError::Invalid(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+    })?;
+
+    if !wants_pdf(query.as_deref()) {
+        return Ok(Json(bill.to_json()).into_response());
+    }
+
+    let bytes = pdf::render(&bill);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("inline; filename=\"{}\"", bill.file_name()),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// True for `?pdf`, `?pdf=1`, `?pdf=true`; false for no `pdf` key or `?pdf=0|false`.
+fn wants_pdf(query: Option<&str>) -> bool {
+    query.map_or(false, |q| {
+        q.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            key == "pdf" && !matches!(value, "0" | "false")
+        })
+    })
 }
 
 #[tokio::main]
 async fn main() {
     let data_file =
         env::var("DATA_FILE").unwrap_or_else(|_| "../api validation/data.json".to_string());
+    let bills_file = env::var("BILLS_FILE").unwrap_or_else(|_| "data/bills.json".to_string());
+    pdf::warm_up();
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
 
     let app = Router::new()
@@ -120,12 +190,16 @@ async fn main() {
         .route("/totals", post(totals_post))
         .route("/summary", get(summary))
         .route("/students", get(students))
-        .with_state(data_file.clone());
+        .route("/messbill/:month/:student", get(messbill_bill))
+        .with_state(AppState {
+            data_file: data_file.clone(),
+            bills_file: bills_file.clone(),
+        });
 
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {addr}: {e}"));
-    println!("listening on http://{addr} (data file: {data_file})");
+    println!("listening on http://{addr} (data file: {data_file}, bills file: {bills_file})");
     axum::serve(listener, app).await.expect("server error");
 }
