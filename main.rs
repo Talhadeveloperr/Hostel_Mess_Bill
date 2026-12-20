@@ -73,7 +73,7 @@ fn load(path: &str) -> Result<Value, ApiError> {
 
 /// GET /health
 async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+    Json(json!({ "status": "okay" }))
 }
 
 /// GET /totals — total units per meal from the data file.
