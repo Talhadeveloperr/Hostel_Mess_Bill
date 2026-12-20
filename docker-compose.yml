@@ -1,0 +1,40 @@
+# docker-compose.yml
+# Run on the server with:  docker compose build && docker compose up -d
+#
+# Put the meal data at ./data/data.json (next to this file).
+# To update it, just replace that file - no restart needed, it is re-read on every request.
+
+services:
+  bill_app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: bill-backend:latest
+    container_name: bill-backend
+    restart: always
+
+    environment:
+      DATA_FILE: /data/data.json
+      PORT: "3000"
+
+    ports:
+      - "3000:3000"
+
+    # Mount the folder (not the single file) so a replaced data.json is always picked up
+    volumes:
+      - ./data:/data:ro
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+    networks:
+      - backend
+
+networks:
+  backend:
+    driver: bridge
