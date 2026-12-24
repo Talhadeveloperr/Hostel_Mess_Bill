@@ -44,11 +44,20 @@ const SHEET_H: f32 = 612.0;
 /// Blank border kept around the copies on the sheet (points).
 const SHEET_MARGIN: f32 = 28.0;
 const TICKET_W: f32 = 279.0;
-const TICKET_H: f32 = 578.0;
+const TICKET_H: f32 = 588.0;
 const TICKET_X: [f32; 3] = [31.0, 328.0, 625.0]; // left edge of each copy
 const TICKET_Y: f32 = 70.0; // top edge
 
 type Rgb = (f32, f32, f32);
+
+/// Diagonal background text printed on every copy.
+const WATERMARK: [&str; 2] = ["MESS ATTENDANCE", "BOYS HOSTEL UOG APP"];
+const WATERMARK_SIZE: f32 = 15.0;
+const WATERMARK_ANGLE: f32 = 35.0; // degrees, rising to the right
+/// Printed at the bottom of every copy so the source is clear even on a photocopy.
+const SOURCE_LINE: &str = "Generated through UOG Boys Hostel Mess Attendance App";
+const PALE_STAMP: Rgb = (0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0); // #f2f2f2
+const PALE_WATERMARK: Rgb = (0xe6 as f32 / 255.0, 0xe6 as f32 / 255.0, 0xe6 as f32 / 255.0); // #e6e6e6
 
 /// Extra space between letters of the blue heading and the invoice title (points).
 const TRACKING: f32 = 0.54;
@@ -244,30 +253,36 @@ impl Ticket<'_> {
         self.line(VALUE_X, underline, RIGHT, underline, 0.55, BLACK);
     }
 
-    /// Pale, slightly tilted stamp text centred on (cx, cy).
-    fn watermark(&mut self, s: &str, cx: f32, cy: f32) {
-        let size = 10.909;
-        let (sin, cos) = 5.0_f32.to_radians().sin_cos();
-        let half = text_width(s, size) / 2.0;
-        // centre of the text's baseline box, moved back along the rotated baseline
-        let (px, py) = (self.x(cx), self.y(cy) - 0.29 * size);
-        // The template draws it black (fake bold, like other bold text) at 5.1 %
-        // opacity, which on white paper is #f2f2f2.
-        let pale = (0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0);
-        self.fill(pale);
-        self.stroke_color(pale);
+    /// Pale tilted text (one or more centred lines) around (cx, cy), drawn bold.
+    /// `angle` is counter-clockwise in degrees.
+    fn stamp(&mut self, lines: &[&str], cx: f32, cy: f32, size: f32, angle: f32, color: Rgb) {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (cx, cy) = (self.x(cx), self.y(cy));
+        let gap = size * 1.35; // distance between lines
+
+        self.fill(color);
+        self.stroke_color(color);
         self.c.set_line_width(size / 30.0);
         self.c.set_text_rendering_mode(TextRenderingMode::FillStroke);
-        self.c.begin_text();
-        self.c.set_font(Name(b"F1"), size);
-        self.c.set_text_matrix([cos, sin, -sin, cos, px - half * cos, py - half * sin]);
-        self.c.show(Str(&win_ansi(s)));
-        self.c.end_text();
+        for (i, line) in lines.iter().enumerate() {
+            // Offset of this line's centre from (cx, cy), perpendicular to the baseline.
+            let off = ((lines.len() - 1) as f32 / 2.0 - i as f32) * gap - 0.29 * size;
+            let half = text_width(line, size) / 2.0;
+            let (sx, sy) = (cx - sin * off - cos * half, cy + cos * off - sin * half);
+            self.c.begin_text();
+            self.c.set_font(Name(b"F1"), size);
+            self.c.set_text_matrix([cos, sin, -sin, cos, sx, sy]);
+            self.c.show(Str(&win_ansi(line)));
+            self.c.end_text();
+        }
         self.c.set_text_rendering_mode(TextRenderingMode::Fill);
     }
 
     fn draw(&mut self, copy: &str, bill: &Bill, logo_aspect: f32) {
         let (left, right, mid) = (10.0, 269.0, 139.5);
+
+        // Background watermark: behind everything else on the copy.
+        self.stamp(&WATERMARK, mid, 289.0, WATERMARK_SIZE, WATERMARK_ANGLE, PALE_WATERMARK);
 
         // Dashed outer border.
         self.c.save_state();
@@ -362,13 +377,15 @@ impl Ticket<'_> {
         self.rect_stroke(left, 501.0, right - left, 42.0, 1.1, BLACK);
         self.c.restore_state();
         self.text(Font::Bold, 4.3636, Align::Left, left + 2.0, 507.0, STAMP_LABEL, "OFFICIAL BANK STAMP & SIGNATURE");
-        self.watermark("VERIFIED / PAID", mid, 523.0);
+        self.stamp(&["VERIFIED / PAID"], mid, 523.0, 10.909, 5.0, PALE_STAMP);
 
         // Footer.
         self.dashed_line(left, 548.0, right, 548.0, 0.5, FOOTER_RULE, [1.0, 1.0]);
         let generated = format!("Generated at: {}", bill.generated_at);
         self.text(Font::Regular, 4.3636, Align::Center, mid, 556.0, GRAY, &generated);
         self.text(Font::Bold, 4.9091, Align::Center, mid, 563.0, BLACK, "System Generated, requires no signature.");
+        let size = fit(SOURCE_LINE, 6.0, (right - left) * SCALE);
+        self.text(Font::Regular, size, Align::Center, mid, 573.0, GRAY, SOURCE_LINE);
     }
 }
 
