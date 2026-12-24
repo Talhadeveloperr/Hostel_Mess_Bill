@@ -30,11 +30,19 @@ const ACCOUNT: &str = "A/C Number: 6510031945600068";
 const BRANCH: &str = "Branch: UOG Hafiz Hayat Campus (The Bank of Punjab)";
 const COPIES: [&str; 3] = ["BANK COPY", "WARDEN OFFICE COPY", "DEPOSITOR COPY"];
 
-// Page: US Letter. All layout numbers below are in "template pixels" (the
+// The three copies are laid out on the template's portrait Letter page
+// (PAGE_W x PAGE_H). All layout numbers below are in "template pixels" (the
 // template was designed on a 935 px wide page); SCALE converts them to points.
+// `render` then scales that block up to fill a landscape Letter sheet.
 const PAGE_W: f32 = 612.0;
 const PAGE_H: f32 = 792.0;
 const SCALE: f32 = PAGE_W / 935.0;
+
+/// Output sheet: US Letter, landscape.
+const SHEET_W: f32 = 792.0;
+const SHEET_H: f32 = 612.0;
+/// Blank border kept around the copies on the sheet (points).
+const SHEET_MARGIN: f32 = 28.0;
 const TICKET_W: f32 = 279.0;
 const TICKET_H: f32 = 578.0;
 const TICKET_X: [f32; 3] = [31.0, 328.0, 625.0]; // left edge of each copy
@@ -402,10 +410,22 @@ pub fn render(bill: &Bill) -> Vec<u8> {
     let logo_id = Ref::new(7);
     let info_id = Ref::new(8);
 
+    // Bounding box of the three copies in design coordinates (y up, from page bottom).
+    let (left, right) = (TICKET_X[0] * SCALE, (TICKET_X[2] + TICKET_W) * SCALE);
+    let (top, bottom) = (PAGE_H - TICKET_Y * SCALE, PAGE_H - (TICKET_Y + TICKET_H) * SCALE);
+    let (block_w, block_h) = (right - left, top - bottom);
+    // Scale to the sheet width (limited by height too), centred vertically.
+    let k = ((SHEET_W - 2.0 * SHEET_MARGIN) / block_w).min((SHEET_H - 2.0 * SHEET_MARGIN) / block_h);
+    let tx = (SHEET_W - k * block_w) / 2.0 - k * left;
+    let ty = (SHEET_H - k * block_h) / 2.0 - k * bottom;
+
     let mut content = Content::new();
+    content.save_state();
+    content.transform([k, 0.0, 0.0, k, tx, ty]);
     for (copy, ox) in COPIES.iter().zip(TICKET_X) {
         Ticket { c: &mut content, ox }.draw(copy, bill, logo_w as f32 / logo_h as f32);
     }
+    content.restore_state();
 
     let mut pdf = Pdf::new();
     pdf.catalog(catalog_id).pages(page_tree_id);
@@ -415,7 +435,7 @@ pub fn render(bill: &Bill) -> Vec<u8> {
         .producer(TextStr("bill"));
 
     let mut page = pdf.page(page_id);
-    page.media_box(Rect::new(0.0, 0.0, PAGE_W, PAGE_H));
+    page.media_box(Rect::new(0.0, 0.0, SHEET_W, SHEET_H));
     page.parent(page_tree_id);
     page.contents(content_id);
     let mut resources = page.resources();
