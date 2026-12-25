@@ -1,3 +1,4 @@
+mod db;
 mod messbill;
 mod pdf;
 mod r2;
@@ -27,6 +28,11 @@ struct AppState {
     api_token: Option<String>,
     /// Where generated bills are stored. `None` = R2 not configured.
     r2: Option<Arc<r2::R2>>,
+    /// Request log and bill versions.
+    db: Arc<db::Db>,
+    /// Handles one bill request at a time, so two requests for the same student
+    /// cannot both pick the same version number.
+    bill_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 const MEALS: [&str; 3] = ["breakfast", "lunch", "dinner"];
@@ -132,9 +138,17 @@ async fn students(State(st): State<AppState>) -> ApiResult {
 /// Body:    `application/x-www-form-urlencoded`, one key per bill field (see
 ///          `messbill::Bill::from_form`). "Generated at" is set by the server.
 ///
-/// Creates the bill PDF, uploads it to the R2 bucket as
-/// `messbill/<month>/<rollNo>v<version>.pdf` (a new version on every call) and returns
-/// the document's URL as JSON.
+/// * First request for a student and month: the PDF is created, uploaded to R2 as
+///   `messbill/<month>/<rollNo>v1.pdf` and stored in the database (201).
+/// * Same data again: nothing is generated or uploaded, the existing version and its
+///   URL are returned (200, `"changed": false`).
+/// * Changed data: a new version (v2, v3, ...) is created and uploaded (201). Older
+///   versions stay in the bucket and in the database.
+///
+/// Response body (JSON): `changed`, `billNo`, `rollNo`, `total`, `generatedAt`, `version`.
+/// The document's URL is stored in the database (`bills.url`), not returned.
+///
+/// Every request (and how it ended) is also recorded in the `requests` table.
 async fn messbill_create(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -149,6 +163,83 @@ async fn messbill_create(
             .into_response());
     };
 
+    // Log the request before doing anything with it (only authenticated requests are logged).
+    let raw = String::from_utf8_lossy(&body);
+    let payload: String = raw.chars().take(4000).collect();
+    let request_id = st.db.start_request(&payload).map_err(|e| {
+        eprintln!("{e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable").into_response()
+    })?;
+
+    let outcome = process_bill(&st, &r2, &headers, &body).await;
+
+    let (response, status, http, student, version, error) = match outcome {
+        Ok(done) => {
+            let code = if done.created { StatusCode::CREATED } else { StatusCode::OK };
+            (
+                (code, Json(done.body)).into_response(),
+                if done.created { "created" } else { "unchanged" },
+                code,
+                Some((done.month, done.roll_no)),
+                Some(done.version),
+                None,
+            )
+        }
+        Err(fail) => {
+            eprintln!("request {request_id} {}: {}", fail.status, fail.detail);
+            (
+                (fail.http, fail.message).into_response(),
+                fail.status,
+                fail.http,
+                fail.student,
+                None,
+                Some(fail.detail),
+            )
+        }
+    };
+    let (month, roll) = student.unzip();
+    if let Err(e) = st.db.finish_request(request_id, status, http.as_u16(), month.as_deref(), roll.as_deref(), version, error.as_deref()) {
+        eprintln!("could not update request {request_id}: {e}");
+    }
+    Ok(response)
+}
+
+/// A request that did not produce a bill.
+struct Fail {
+    http: StatusCode,
+    /// Shown to the caller.
+    message: String,
+    /// Stored in the database and logged (may contain more detail).
+    detail: String,
+    /// `invalid` (the caller's fault) or `failed` (ours).
+    status: &'static str,
+    student: Option<(String, String)>,
+}
+
+impl Fail {
+    fn invalid(http: StatusCode, message: String) -> Fail {
+        Fail { http, detail: message.clone(), message, status: "invalid", student: None }
+    }
+    fn server(message: &str, detail: String, student: &(String, String)) -> Fail {
+        Fail {
+            http: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.to_string(),
+            detail,
+            status: "failed",
+            student: Some(student.clone()),
+        }
+    }
+}
+
+struct Done {
+    created: bool,
+    month: String,
+    roll_no: String,
+    version: u32,
+    body: Value,
+}
+
+async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &Bytes) -> Result<Done, Fail> {
     let is_form = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -156,43 +247,95 @@ async fn messbill_create(
             v.trim_start().to_ascii_lowercase().starts_with("application/x-www-form-urlencoded")
         });
     if !is_form {
-        return Err((
+        return Err(Fail::invalid(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "send the fields as application/x-www-form-urlencoded".to_string(),
-        )
-            .into_response());
+        ));
+    }
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(body)
+        .map_err(|e| Fail::invalid(StatusCode::BAD_REQUEST, format!("invalid form body: {e}")))?;
+    let bill = messbill::Bill::from_form(&form)
+        .map_err(|errors| Fail::invalid(StatusCode::BAD_REQUEST, errors.join("\n")))?;
+
+    // Same cleaned names as used in the bucket's folder structure.
+    let student = (r2::safe_segment(&bill.month), r2::safe_segment(&bill.roll_no));
+    let (month, roll) = (student.0.as_str(), student.1.as_str());
+    let data = bill.fingerprint();
+
+    let _one_at_a_time = st.bill_lock.lock().await;
+    let db_error = |e: String| Fail::server("database error", e, &student);
+
+    let latest = st.db.latest_bill(month, roll).map_err(db_error)?;
+
+    // Nothing changed since the last version: hand back the existing document.
+    if let Some(last) = latest.as_ref().filter(|l| l.data == data) {
+        // A stored presigned link that is (nearly) expired is replaced in the database;
+        // computing it needs no request to R2.
+        if last.url_expires_at.map_or(false, |t| t < db::now_unix() + 24 * 3600) {
+            let (fresh, lifetime) = r2.url_for(&last.key);
+            let expires_at = lifetime.map(|s| db::now_unix() + s as i64);
+            st.db.update_url(month, roll, last.version, &fresh, expires_at).map_err(db_error)?;
+        }
+        return Ok(Done {
+            created: false,
+            month: student.0.clone(),
+            roll_no: student.1.clone(),
+            version: last.version,
+            body: json!({
+                "changed": false,
+                "billNo": bill.bill_no,
+                "rollNo": bill.roll_no,
+                "total": bill.total(),
+                "generatedAt": last.generated_at,
+                "version": last.version,
+            }),
+        });
     }
 
-    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&body)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid form body: {e}")).into_response())?;
-    let bill = messbill::Bill::from_form(&form)
-        .map_err(|errors| (StatusCode::BAD_REQUEST, errors.join("\n")).into_response())?;
-
-    let bytes = pdf::render(&bill);
+    // New student/month, or the data changed: make the next version.
+    let first_version = latest.map_or(1, |l| l.version + 1);
+    let pdf = pdf::render(&bill);
     let uploaded = r2
-        .upload_bill(&bill.month, &bill.roll_no, bytes)
+        .upload_version(&bill.month, &bill.roll_no, first_version, pdf)
         .await
-        .map_err(|e| {
-            eprintln!("upload failed for {} {}: {e}", bill.month, bill.roll_no);
-            (StatusCode::BAD_GATEWAY, "could not store the bill in R2".to_string()).into_response()
+        .map_err(|e| Fail {
+            http: StatusCode::BAD_GATEWAY,
+            message: "could not store the bill in R2".to_string(),
+            detail: e,
+            status: "failed",
+            student: Some(student.clone()),
         })?;
+    let expires_at = uploaded.url_expires_in.map(|s| db::now_unix() + s as i64);
+    st.db
+        .insert_bill(&db::NewBill {
+            month,
+            roll_no: roll,
+            version: uploaded.version,
+            data: &data,
+            name: &bill.name,
+            total: bill.total(),
+            generated_at: &bill.generated_at,
+            key: &uploaded.key,
+            url: &uploaded.url,
+            url_expires_at: expires_at,
+        })
+        .map_err(|e| Fail::server("uploaded, but could not be saved in the database", e, &student))?;
+    println!("stored {} ({} request to R2)", uploaded.key, uploaded.requests);
 
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "month": bill.month,
-            "rollNo": bill.roll_no,
+    Ok(Done {
+        created: true,
+        month: student.0.clone(),
+        roll_no: student.1.clone(),
+        version: uploaded.version,
+        body: json!({
+            "changed": true,
             "billNo": bill.bill_no,
+            "rollNo": bill.roll_no,
             "total": bill.total(),
             "generatedAt": bill.generated_at,
             "version": uploaded.version,
-            "bucket": uploaded.bucket,
-            "key": uploaded.key,
-            "url": uploaded.url,
-            "urlExpiresInSeconds": uploaded.url_expires_in,
-        })),
-    )
-        .into_response())
+        }),
+    })
 }
 
 /// Checks `Authorization: Bearer <token>` against `API_TOKEN`.
@@ -255,6 +398,10 @@ async fn main() {
             None
         }
     };
+    let database_file = env::var("DATABASE_FILE").unwrap_or_else(|_| "state/bill.db".to_string());
+    let db = db::Db::open(std::path::Path::new(&database_file))
+        .unwrap_or_else(|e| panic!("{e}"));
+    println!("database: {database_file}");
     pdf::warm_up();
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
 
@@ -272,6 +419,8 @@ async fn main() {
             data_file: data_file.clone(),
             api_token,
             r2,
+            db: Arc::new(db),
+            bill_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
 
     let addr = format!("0.0.0.0:{port}");
