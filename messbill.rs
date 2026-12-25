@@ -1,57 +1,18 @@
-//! Mess bill data: the input file format, lookup, and all the text formatting
-//! (dates, money, amount in words) used on the printed bill.
+//! A mess bill built from the fields posted to the API, plus all the text
+//! formatting (dates, money, amount in words) used on the printed bill.
 
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
-use serde_json::{json, Value};
+const DEFAULT_FINE_PER_DAY: u32 = 30;
+const DEFAULT_MAX_FINE: u32 = 600;
+/// Longest accepted text field (name, allotment, ...).
+const MAX_TEXT_LEN: usize = 100;
+/// Largest accepted amount, as a sanity check against typos.
+const MAX_AMOUNT: i64 = 100_000_000;
 
 // ---------------------------------------------------------------------------
-// Input file format (bills.json)
-// ---------------------------------------------------------------------------
-
-/// The whole file: month label (e.g. "NOV_26") -> that month's bills.
-pub type BillsFile = HashMap<String, MonthData>;
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MonthData {
-    /// "YYYY-MM-DD"
-    pub due_date: String,
-    /// "YYYY-MM-DD". Defaults to the last day of the due-date month.
-    pub valid_upto: Option<String>,
-    #[serde(default = "default_fine_per_day")]
-    pub fine_per_day: u32,
-    #[serde(default = "default_max_fine")]
-    pub max_fine: u32,
-    /// Printed as-is, e.g. "09/12/2026 04:14 pm". Defaults to the current time.
-    pub generated_at: Option<String>,
-    /// Roll number -> bill.
-    pub students: HashMap<String, StudentBill>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StudentBill {
-    pub bill_no: u64,
-    pub name: String,
-    pub allotment: String,
-    pub units_heads: i64,
-    pub mess_bill: i64,
-    #[serde(default)]
-    pub arrears: i64,
-}
-
-fn default_fine_per_day() -> u32 {
-    30
-}
-fn default_max_fine() -> u32 {
-    600
-}
-
-// ---------------------------------------------------------------------------
-// A resolved bill, ready to print
+// A bill, ready to print
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -71,15 +32,132 @@ pub struct Bill {
     pub generated_at: String,
 }
 
-#[derive(Debug)]
-pub enum LookupError {
-    /// Month or student not in the file -> 404
-    NotFound(String),
-    /// Data in the file is unusable (bad date, ...) -> 500
-    Invalid(String),
-}
-
 impl Bill {
+    /// Builds a bill from form fields (`application/x-www-form-urlencoded`).
+    ///
+    /// | field        | required | example              |
+    /// |--------------|----------|----------------------|
+    /// | month        | yes      | NOV_26               |
+    /// | rollNo       | yes      | 23021519-005         |
+    /// | billNo       | yes      | 188                  |
+    /// | name         | yes      | Muhammad Talha Khalid|
+    /// | allotment    | yes      | B-13 (H1-ABH)        |
+    /// | dueDate      | yes      | 2026-12-10           |
+    /// | unitsHeads   | yes      | 7520                 |
+    /// | messBill     | yes      | 8070                 |
+    /// | arrears      | no (0)   | 0                    |
+    /// | validUpto    | no       | 2026-12-31 (default: end of the due-date month) |
+    /// | finePerDay   | no (30)  | 30                   |
+    /// | maxFine      | no (600) | 600                  |
+    ///
+    /// Key names ignore case, `_`, `-` and spaces, so `bill_no` and `BillNo` work too.
+    /// "Generated at" is always the server's current time; a posted value is ignored.
+    ///
+    /// On failure returns every problem found, one message per field.
+    pub fn from_form(form: &HashMap<String, String>) -> Result<Bill, Vec<String>> {
+        let fields: HashMap<String, &str> = form
+            .iter()
+            .map(|(k, v)| (normalize_key(k), v.trim()))
+            .collect();
+        let mut errors: Vec<String> = Vec::new();
+
+        let get = |key: &str| fields.get(key).copied().filter(|v| !v.is_empty());
+
+        let mut text = |key: &str, label: &str| -> String {
+            match get(key) {
+                None => {
+                    errors.push(format!("{label} is required"));
+                    String::new()
+                }
+                Some(v) if v.chars().count() > MAX_TEXT_LEN => {
+                    errors.push(format!("{label} is longer than {MAX_TEXT_LEN} characters"));
+                    String::new()
+                }
+                Some(v) => v.to_string(),
+            }
+        };
+        let month = text("month", "month");
+        let roll_no = text("rollno", "rollNo");
+        let name = text("name", "name");
+        let allotment = text("allotment", "allotment");
+
+        fn number<T: std::str::FromStr>(
+            errors: &mut Vec<String>,
+            value: Option<&str>,
+            label: &str,
+            default: Option<T>,
+        ) -> Option<T> {
+            match value {
+                None => {
+                    if default.is_none() {
+                        errors.push(format!("{label} is required"));
+                    }
+                    default
+                }
+                Some(v) => match v.parse::<T>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        errors.push(format!("{label} must be a whole number, got \"{v}\""));
+                        None
+                    }
+                },
+            }
+        }
+        let bill_no = number::<u64>(&mut errors, get("billno"), "billNo", None);
+        let units_heads = number::<i64>(&mut errors, get("unitsheads"), "unitsHeads", None);
+        let mess_bill = number::<i64>(&mut errors, get("messbill"), "messBill", None);
+        let arrears = number::<i64>(&mut errors, get("arrears"), "arrears", Some(0));
+        let fine_per_day = number::<u32>(&mut errors, get("fineperday"), "finePerDay", Some(DEFAULT_FINE_PER_DAY));
+        let max_fine = number::<u32>(&mut errors, get("maxfine"), "maxFine", Some(DEFAULT_MAX_FINE));
+
+        for (label, v) in [("unitsHeads", units_heads), ("messBill", mess_bill), ("arrears", arrears)] {
+            if v.map_or(false, |v| v.abs() > MAX_AMOUNT) {
+                errors.push(format!("{label} is out of range"));
+            }
+        }
+
+        let mut date = |key: &str, label: &str| -> Option<Date> {
+            match get(key) {
+                None => {
+                    if label != "validUpto" {
+                        errors.push(format!("{label} is required"));
+                    }
+                    None
+                }
+                Some(v) => match Date::parse(v) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        errors.push(format!("{label}: {e}"));
+                        None
+                    }
+                },
+            }
+        };
+        let due_date = date("duedate", "dueDate");
+        let valid_upto = date("validupto", "validUpto");
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        // No errors, so every required value is present.
+        let due_date = due_date.unwrap();
+        Ok(Bill {
+            month,
+            roll_no,
+            bill_no: bill_no.unwrap(),
+            name,
+            allotment,
+            due_date,
+            valid_upto: valid_upto.unwrap_or_else(|| due_date.end_of_month()),
+            fine_per_day: fine_per_day.unwrap(),
+            max_fine: max_fine.unwrap(),
+            units_heads: units_heads.unwrap(),
+            mess_bill: mess_bill.unwrap(),
+            arrears: arrears.unwrap(),
+            generated_at: now_pkt(),
+        })
+    }
+
     /// Total payable = mess bill + arrears. ("Units/Heads" is the part of the
     /// mess bill shown for information, it is not added again.)
     pub fn total(&self) -> i64 {
@@ -137,68 +215,14 @@ impl Bill {
         };
         format!("messbill_{}_{}.pdf", clean(&self.month), clean(&self.roll_no))
     }
-
-    /// JSON shown by the endpoint when `?pdf` is not given.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "month": self.month,
-            "rollNo": self.roll_no,
-            "billNo": self.bill_no,
-            "name": self.name,
-            "allotment": self.allotment,
-            "dueDate": self.due_date.iso(),
-            "validUpto": self.valid_upto.iso(),
-            "finePerDay": self.fine_per_day,
-            "maxFine": self.max_fine,
-            "unitsHeads": self.units_heads,
-            "messBill": self.mess_bill,
-            "arrears": self.arrears,
-            "total": self.total(),
-            "totalInWords": self.total_in_words(),
-            "generatedAt": self.generated_at,
-        })
-    }
 }
 
-/// Finds one student's bill. Month and roll number are matched case-insensitively.
-pub fn find_bill(file: &BillsFile, month: &str, student: &str) -> Result<Bill, LookupError> {
-    let (month_key, m) = file
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(month))
-        .ok_or_else(|| LookupError::NotFound(format!("no bills for month \"{month}\"")))?;
-
-    let (roll, s) = m
-        .students
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(student))
-        .ok_or_else(|| {
-            LookupError::NotFound(format!("no bill for \"{student}\" in month \"{month_key}\""))
-        })?;
-
-    let invalid = |what: &str, e: String| {
-        LookupError::Invalid(format!("{month_key}: bad {what}: {e}"))
-    };
-    let due_date = Date::parse(&m.due_date).map_err(|e| invalid("dueDate", e))?;
-    let valid_upto = match &m.valid_upto {
-        Some(v) => Date::parse(v).map_err(|e| invalid("validUpto", e))?,
-        None => due_date.end_of_month(),
-    };
-
-    Ok(Bill {
-        month: month_key.clone(),
-        roll_no: roll.clone(),
-        bill_no: s.bill_no,
-        name: s.name.clone(),
-        allotment: s.allotment.clone(),
-        due_date,
-        valid_upto,
-        fine_per_day: m.fine_per_day,
-        max_fine: m.max_fine,
-        units_heads: s.units_heads,
-        mess_bill: s.mess_bill,
-        arrears: s.arrears,
-        generated_at: m.generated_at.clone().unwrap_or_else(now_pkt),
-    })
+/// "billNo", "bill_no" and "Bill-No" all become "billno".
+fn normalize_key(k: &str) -> String {
+    k.chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -227,7 +251,7 @@ impl Date {
         let y: i32 = it.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
         let m: u32 = it.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
         let d: u32 = it.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-        if it.next().is_some() || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+        if it.next().is_some() || !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
             return Err(bad());
         }
         Ok(Date { y, m, d })
@@ -245,10 +269,6 @@ impl Date {
         // 1970-01-01 was a Thursday (index 4, Sunday = 0).
         let days = days_from_civil(self.y, self.m, self.d);
         WEEKDAYS[(days + 4).rem_euclid(7) as usize]
-    }
-
-    pub fn iso(self) -> String {
-        format!("{:04}-{:02}-{:02}", self.y, self.m, self.d)
     }
 }
 
@@ -442,5 +462,51 @@ mod tests {
         // 2026-12-09 11:14:00 UTC = 04:14 pm in Pakistan (+5)
         let secs = days_from_civil(2026, 12, 9) * 86400 + 11 * 3600 + 14 * 60 + 5 * 3600;
         assert_eq!(format_timestamp(secs), "09/12/2026 04:14 pm");
+    }
+
+    fn form(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    const VALID: [(&str, &str); 9] = [
+        ("month", "NOV_26"),
+        ("rollNo", "23021519-005"),
+        ("billNo", "188"),
+        ("name", "Muhammad Talha Khalid"),
+        ("allotment", "B-13 (H1-ABH)"),
+        ("dueDate", "2026-12-10"),
+        ("unitsHeads", "7520"),
+        ("messBill", "8070"),
+        ("generatedAt", "ignored"),
+    ];
+
+    #[test]
+    fn form_builds_the_sample_bill() {
+        let bill = Bill::from_form(&form(&VALID)).unwrap();
+        assert_eq!(bill.total_text(), "Rs. 8,070");
+        assert_eq!(bill.arrears_text(), "-");
+        assert_eq!(bill.valid_upto_text(), "31-December-2026"); // default: end of month
+        assert_eq!(bill.fine_per_day, 30);
+        assert_eq!(bill.max_fine, 600);
+        assert_ne!(bill.generated_at, "ignored"); // always generated by the server
+    }
+
+    #[test]
+    fn form_key_names_are_forgiving() {
+        let mut pairs = VALID.to_vec();
+        pairs.retain(|(k, _)| *k != "rollNo" && *k != "billNo");
+        pairs.push(("ROLL_NO", "23021519-005"));
+        pairs.push(("bill-no", "188"));
+        assert!(Bill::from_form(&form(&pairs)).is_ok());
+    }
+
+    #[test]
+    fn form_reports_every_problem() {
+        let errors = Bill::from_form(&form(&[("month", "NOV_26"), ("billNo", "abc"), ("dueDate", "10/12/2026")]))
+            .unwrap_err();
+        let all = errors.join("; ");
+        for expected in ["rollNo is required", "name is required", "billNo must be", "dueDate:", "messBill is required"] {
+            assert!(all.contains(expected), "{expected} not in: {all}");
+        }
     }
 }

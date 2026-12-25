@@ -1,11 +1,13 @@
 mod messbill;
 mod pdf;
 
+use std::collections::HashMap;
 use std::{env, fs};
 
 use axum::{
-    extract::{Path, RawQuery, State},
-    http::{header, StatusCode},
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -19,8 +21,8 @@ type ApiResult = Result<Json<Value>, ApiError>;
 struct AppState {
     /// Attendance data (`data.json`) used by /totals, /summary, /students.
     data_file: String,
-    /// Mess bill data (`bills.json`) used by /messbill.
-    bills_file: String,
+    /// Bearer token required by POST /messbill (`API_TOKEN` in .env). `None` = not configured.
+    api_token: Option<String>,
 }
 
 const MEALS: [&str; 3] = ["breakfast", "lunch", "dinner"];
@@ -120,36 +122,37 @@ async fn students(State(st): State<AppState>) -> ApiResult {
     Ok(Json(Value::Array(students_of(&data).to_vec())))
 }
 
-/// GET /messbill/{month}/{student}        -> the bill as JSON
-/// GET /messbill/{month}/{student}?pdf    -> the bill as a PDF (3 copies on one page)
+/// POST /messbill
 ///
-/// `month` is the label used in bills.json (e.g. NOV_26), `student` is the roll number.
-async fn messbill_bill(
+/// Header:  `Authorization: Bearer <API_TOKEN>`
+/// Body:    `application/x-www-form-urlencoded`, one key per bill field (see
+///          `messbill::Bill::from_form`). "Generated at" is set by the server.
+/// Returns: the bill as a PDF (three copies on one landscape page).
+async fn messbill_create(
     State(st): State<AppState>,
-    Path((month, student)): Path<(String, String)>,
-    RawQuery(query): RawQuery,
-) -> Result<Response, ApiError> {
-    let text = fs::read_to_string(&st.bills_file).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("cannot read {}: {e}", st.bills_file),
-        )
-    })?;
-    let file: messbill::BillsFile = serde_json::from_str(&text).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("invalid JSON in {}: {e}", st.bills_file),
-        )
-    })?;
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    authorize(&st, &headers)?;
 
-    let bill = messbill::find_bill(&file, &month, &student).map_err(|e| match e {
-        messbill::LookupError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-        messbill::LookupError::Invalid(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
-    })?;
-
-    if !wants_pdf(query.as_deref()) {
-        return Ok(Json(bill.to_json()).into_response());
+    let is_form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map_or(false, |v| {
+            v.trim_start().to_ascii_lowercase().starts_with("application/x-www-form-urlencoded")
+        });
+    if !is_form {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send the fields as application/x-www-form-urlencoded".to_string(),
+        )
+            .into_response());
     }
+
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid form body: {e}")).into_response())?;
+    let bill = messbill::Bill::from_form(&form)
+        .map_err(|errors| (StatusCode::BAD_REQUEST, errors.join("\n")).into_response())?;
 
     let bytes = pdf::render(&bill);
     Ok((
@@ -166,21 +169,52 @@ async fn messbill_bill(
         .into_response())
 }
 
-/// True for `?pdf`, `?pdf=1`, `?pdf=true`; false for no `pdf` key or `?pdf=0|false`.
-fn wants_pdf(query: Option<&str>) -> bool {
-    query.map_or(false, |q| {
-        q.split('&').any(|pair| {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            key == "pdf" && !matches!(value, "0" | "false")
-        })
-    })
+/// Checks `Authorization: Bearer <token>` against `API_TOKEN`.
+fn authorize(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = st.api_token.as_deref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "API_TOKEN is not configured on the server",
+        )
+            .into_response());
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, token) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token.trim())
+        });
+    match given {
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "missing or invalid bearer token",
+        )
+            .into_response()),
+    }
+}
+
+/// Compares secrets without stopping at the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
+    }
+    diff == 0
 }
 
 #[tokio::main]
 async fn main() {
+    // Load .env (if there is one) before reading any settings.
+    dotenvy::dotenv().ok();
     let data_file =
         env::var("DATA_FILE").unwrap_or_else(|_| "../api validation/data.json".to_string());
-    let bills_file = env::var("BILLS_FILE").unwrap_or_else(|_| "data/bills.json".to_string());
+    let api_token = env::var("API_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if api_token.is_none() {
+        eprintln!("WARNING: API_TOKEN is not set - POST /messbill will answer 503 until it is");
+    }
     pdf::warm_up();
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
 
@@ -190,16 +224,19 @@ async fn main() {
         .route("/totals", post(totals_post))
         .route("/summary", get(summary))
         .route("/students", get(students))
-        .route("/messbill/:month/:student", get(messbill_bill))
+        .route(
+            "/messbill",
+            post(messbill_create).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .with_state(AppState {
             data_file: data_file.clone(),
-            bills_file: bills_file.clone(),
+            api_token,
         });
 
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {addr}: {e}"));
-    println!("listening on http://{addr} (data file: {data_file}, bills file: {bills_file})");
+    println!("listening on http://{addr} (data file: {data_file})");
     axum::serve(listener, app).await.expect("server error");
 }
