@@ -158,6 +158,27 @@ impl Bill {
         })
     }
 
+    /// Everything that is printed on the bill, as canonical JSON, except "generated at".
+    /// Two bills with the same fingerprint are the same document.
+    pub fn fingerprint(&self) -> String {
+        let iso = |d: Date| format!("{:04}-{:02}-{:02}", d.y, d.m, d.d);
+        serde_json::json!({
+            "month": self.month,
+            "rollNo": self.roll_no,
+            "billNo": self.bill_no,
+            "name": self.name,
+            "allotment": self.allotment,
+            "dueDate": iso(self.due_date),
+            "validUpto": iso(self.valid_upto),
+            "finePerDay": self.fine_per_day,
+            "maxFine": self.max_fine,
+            "unitsHeads": self.units_heads,
+            "messBill": self.mess_bill,
+            "arrears": self.arrears,
+        })
+        .to_string()
+    }
+
     /// Total payable = mess bill + arrears. ("Units/Heads" is the part of the
     /// mess bill shown for information, it is not added again.)
     pub fn total(&self) -> i64 {
