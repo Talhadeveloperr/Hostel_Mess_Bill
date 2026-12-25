@@ -1,8 +1,15 @@
 //! Uploads generated bills to a Cloudflare R2 bucket (S3-compatible API).
 //!
-//! Requests are signed with AWS Signature V4 directly (no AWS SDK needed):
-//! a ListObjectsV2 to find the next version number, a PutObject for the PDF,
-//! and either a public URL or a presigned GET URL for the response.
+//! Requests are signed with AWS Signature V4 directly (no AWS SDK needed).
+//!
+//! One new bill version = exactly one request to R2 (a PutObject). The version
+//! number is decided by the caller (from the SQLite database), not by asking the
+//! bucket, and the URL handed back is computed locally (public URL, or a
+//! presigned link), so nothing else is sent to Cloudflare.
+//!
+//! The upload carries `If-None-Match: *`, so R2 refuses to overwrite an existing
+//! version. That can only happen if the database was lost; the upload then simply
+//! moves on to the next free version.
 //!
 //! Layout in the bucket: `messbill/<MONTH>/<ROLL>v<N>.pdf`,
 //! e.g. `messbill/NOV_26/23021519-005v1.pdf`.
@@ -32,18 +39,16 @@ pub struct R2 {
     /// Optional public base URL of the bucket (custom domain or r2.dev).
     public_url: Option<String>,
     client: reqwest::Client,
-    /// Serialises "find next version, then upload" so two requests for the same
-    /// student cannot pick the same version number.
-    lock: tokio::sync::Mutex<()>,
 }
 
 pub struct Uploaded {
-    pub bucket: String,
     pub key: String,
     pub version: u32,
     pub url: String,
     /// `Some` when `url` is a presigned link that expires, `None` for a public URL.
     pub url_expires_in: Option<u64>,
+    /// How many requests were sent to R2 for this document (1 normally).
+    pub requests: u32,
 }
 
 impl R2 {
@@ -98,7 +103,6 @@ impl R2 {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .map_err(|e| format!("cannot create HTTP client: {e}"))?,
-            lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -106,65 +110,64 @@ impl R2 {
         &self.bucket
     }
 
-    /// Uploads `pdf` as the next version of this student's bill for the month.
-    pub async fn upload_bill(&self, month: &str, roll_no: &str, pdf: Vec<u8>) -> Result<Uploaded, String> {
-        let (month, roll) = (safe_segment(month), safe_segment(roll_no));
-        let prefix = format!("{KEY_FOLDER}/{month}/{roll}v");
+    /// Uploads `pdf` as `first_version` of this student's bill for the month, or the
+    /// next free version if that one already exists in the bucket.
+    pub async fn upload_version(
+        &self,
+        month: &str,
+        roll_no: &str,
+        first_version: u32,
+        pdf: Vec<u8>,
+    ) -> Result<Uploaded, String> {
+        let student = format!("{KEY_FOLDER}/{}/{}", safe_segment(month), safe_segment(roll_no));
 
-        let _guard = self.lock.lock().await;
-        let version = self.next_version(&prefix).await?;
-        let key = format!("{prefix}{version}.pdf");
-        self.put(&key, pdf).await?;
-
-        let (url, url_expires_in) = match &self.public_url {
-            Some(base) => (format!("{base}/{}", uri_encode(&key, false)), None),
-            None => (self.presigned_get(&key), Some(PRESIGN_SECONDS)),
+        let mut version = first_version;
+        let mut requests = 0;
+        let key = loop {
+            let key = format!("{student}v{version}.pdf");
+            requests += 1;
+            match self.put_new(&key, pdf.clone()).await? {
+                PutResult::Created => break key,
+                PutResult::AlreadyExists => version += 1,
+            }
         };
-        Ok(Uploaded { bucket: self.bucket.clone(), key, version, url, url_expires_in })
+
+        let (url, url_expires_in) = self.url_for(&key);
+        Ok(Uploaded { key, version, url, url_expires_in, requests })
     }
 
-    /// Highest existing `<prefix><N>.pdf` plus one (1 when there is none).
-    async fn next_version(&self, prefix: &str) -> Result<u32, String> {
-        let mut highest = 0;
-        let mut token: Option<String> = None;
-        loop {
-            let mut query = vec![("list-type".to_string(), "2".to_string()), ("prefix".to_string(), prefix.to_string())];
-            if let Some(t) = &token {
-                query.push(("continuation-token".to_string(), t.clone()));
-            }
-            let body = self.request("GET", "", &query, Vec::new(), None).await?;
-            for key in xml_values(&body, "Key") {
-                if let Some(n) = key
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_suffix(".pdf"))
-                    .and_then(|n| n.parse::<u32>().ok())
-                {
-                    highest = highest.max(n);
-                }
-            }
-            if xml_values(&body, "IsTruncated").first().map(String::as_str) == Some("true") {
-                token = xml_values(&body, "NextContinuationToken").into_iter().next();
-                if token.is_some() {
-                    continue;
-                }
-            }
-            return Ok(highest + 1);
+    /// Link to an uploaded document, computed locally (no request to R2): the public
+    /// URL if `R2_PUBLIC_URL` is set, otherwise a presigned link and its lifetime in seconds.
+    pub fn url_for(&self, key: &str) -> (String, Option<u64>) {
+        match &self.public_url {
+            Some(base) => (format!("{base}/{}", uri_encode(key, false)), None),
+            None => (self.presigned_get(key), Some(PRESIGN_SECONDS)),
         }
     }
 
-    async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), String> {
-        self.request("PUT", key, &[], data, Some("application/pdf")).await.map(|_| ())
+    /// PutObject that never replaces an existing object.
+    async fn put_new(&self, key: &str, data: Vec<u8>) -> Result<PutResult, String> {
+        let (status, body) = self
+            .request("PUT", key, data, &[("content-type", "application/pdf"), ("if-none-match", "*")])
+            .await?;
+        match status {
+            s if s.is_success() => Ok(PutResult::Created),
+            reqwest::StatusCode::PRECONDITION_FAILED => Ok(PutResult::AlreadyExists),
+            s => {
+                let snippet: String = body.chars().take(300).collect();
+                Err(format!("R2 answered {s}: {snippet}"))
+            }
+        }
     }
 
-    /// Sends one signed request; returns the response body on a 2xx status.
+    /// Sends one signed request and returns the status and body.
     async fn request(
         &self,
         method: &str,
         key: &str,
-        query: &[(String, String)],
         body: Vec<u8>,
-        content_type: Option<&str>,
-    ) -> Result<String, String> {
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let path = self.path(key);
         let payload_hash = hex(&Sha256::digest(&body));
         let (amz_date, date) = timestamps();
@@ -174,12 +177,10 @@ impl R2 {
             ("x-amz-content-sha256", payload_hash.clone()),
             ("x-amz-date", amz_date.clone()),
         ];
-        if let Some(ct) = content_type {
-            headers.push(("content-type", ct.to_string()));
-        }
-        let authorization = self.authorization(method, &path, query, &headers, &payload_hash, &amz_date, &date);
+        headers.extend(extra_headers.iter().map(|(k, v)| (*k, v.to_string())));
+        let authorization = self.authorization(method, &path, &[], &headers, &payload_hash, &amz_date, &date);
 
-        let url = format!("{}{}{}", self.endpoint, path, query_string(query));
+        let url = format!("{}{}", self.endpoint, path);
         let mut req = self.client.request(method.parse().unwrap(), &url).header("authorization", authorization);
         for (name, value) in &headers {
             if *name != "host" {
@@ -193,12 +194,7 @@ impl R2 {
             .map_err(|e| format!("R2 request failed: {e}"))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        if status.is_success() {
-            Ok(text)
-        } else {
-            let snippet: String = text.chars().take(300).collect();
-            Err(format!("R2 answered {status}: {snippet}"))
-        }
+        Ok((status, text))
     }
 
     /// `/bucket` or `/bucket/key` (path-style addressing), URI-encoded.
@@ -286,7 +282,7 @@ impl R2 {
 
 /// Keeps `[A-Za-z0-9_-]`, replaces everything else (so values from the request
 /// can never add folders or odd characters to the object key).
-fn safe_segment(s: &str) -> String {
+pub fn safe_segment(s: &str) -> String {
     let cleaned: String = s
         .trim()
         .chars()
@@ -345,25 +341,9 @@ fn query_string(query: &[(String, String)]) -> String {
     }
 }
 
-/// Text of every `<tag>…</tag>` in an XML document (enough for ListObjectsV2).
-fn xml_values(xml: &str, tag: &str) -> Vec<String> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(&open) {
-        let after = &rest[start + open.len()..];
-        let Some(end) = after.find(&close) else { break };
-        out.push(
-            after[..end]
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&amp;", "&"),
-        );
-        rest = &after[end + close.len()..];
-    }
-    out
+enum PutResult {
+    Created,
+    AlreadyExists,
 }
 
 #[cfg(test)]
@@ -382,7 +362,6 @@ mod tests {
             host: "examplebucket.s3.amazonaws.com".into(),
             public_url: None,
             client: reqwest::Client::new(),
-            lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -398,11 +377,9 @@ mod tests {
     }
 
     #[test]
-    fn encoding_and_xml() {
+    fn encoding() {
         assert_eq!(uri_encode("messbill/NOV_26/23021519-005v1.pdf", false), "messbill/NOV_26/23021519-005v1.pdf");
         assert_eq!(uri_encode("a b/c", true), "a%20b%2Fc");
-        let xml = "<R><IsTruncated>false</IsTruncated><Contents><Key>messbill/NOV_26/x-1v1.pdf</Key></Contents><Contents><Key>messbill/NOV_26/x-1v2.pdf</Key></Contents></R>";
-        assert_eq!(xml_values(xml, "Key"), ["messbill/NOV_26/x-1v1.pdf", "messbill/NOV_26/x-1v2.pdf"]);
     }
 
     #[test]
