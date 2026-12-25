@@ -1,7 +1,9 @@
 mod messbill;
 mod pdf;
+mod r2;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::{env, fs};
 
 use axum::{
@@ -23,6 +25,8 @@ struct AppState {
     data_file: String,
     /// Bearer token required by POST /messbill (`API_TOKEN` in .env). `None` = not configured.
     api_token: Option<String>,
+    /// Where generated bills are stored. `None` = R2 not configured.
+    r2: Option<Arc<r2::R2>>,
 }
 
 const MEALS: [&str; 3] = ["breakfast", "lunch", "dinner"];
@@ -127,13 +131,23 @@ async fn students(State(st): State<AppState>) -> ApiResult {
 /// Header:  `Authorization: Bearer <API_TOKEN>`
 /// Body:    `application/x-www-form-urlencoded`, one key per bill field (see
 ///          `messbill::Bill::from_form`). "Generated at" is set by the server.
-/// Returns: the bill as a PDF (three copies on one landscape page).
+///
+/// Creates the bill PDF, uploads it to the R2 bucket as
+/// `messbill/<month>/<rollNo>v<version>.pdf` (a new version on every call) and returns
+/// the document's URL as JSON.
 async fn messbill_create(
     State(st): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
     authorize(&st, &headers)?;
+    let Some(r2) = st.r2.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "R2 is not configured on the server (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_REPORTS_BUCKET)",
+        )
+            .into_response());
+    };
 
     let is_form = headers
         .get(header::CONTENT_TYPE)
@@ -155,16 +169,28 @@ async fn messbill_create(
         .map_err(|errors| (StatusCode::BAD_REQUEST, errors.join("\n")).into_response())?;
 
     let bytes = pdf::render(&bill);
+    let uploaded = r2
+        .upload_bill(&bill.month, &bill.roll_no, bytes)
+        .await
+        .map_err(|e| {
+            eprintln!("upload failed for {} {}: {e}", bill.month, bill.roll_no);
+            (StatusCode::BAD_GATEWAY, "could not store the bill in R2".to_string()).into_response()
+        })?;
+
     Ok((
-        [
-            (header::CONTENT_TYPE, "application/pdf".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("inline; filename=\"{}\"", bill.file_name()),
-            ),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-        bytes,
+        StatusCode::CREATED,
+        Json(json!({
+            "month": bill.month,
+            "rollNo": bill.roll_no,
+            "billNo": bill.bill_no,
+            "total": bill.total(),
+            "generatedAt": bill.generated_at,
+            "version": uploaded.version,
+            "bucket": uploaded.bucket,
+            "key": uploaded.key,
+            "url": uploaded.url,
+            "urlExpiresInSeconds": uploaded.url_expires_in,
+        })),
     )
         .into_response())
 }
@@ -215,6 +241,20 @@ async fn main() {
     if api_token.is_none() {
         eprintln!("WARNING: API_TOKEN is not set - POST /messbill will answer 503 until it is");
     }
+    let r2 = match r2::R2::from_env() {
+        Ok(Some(r2)) => {
+            println!("R2 uploads enabled (bucket: {})", r2.bucket());
+            Some(Arc::new(r2))
+        }
+        Ok(None) => {
+            eprintln!("WARNING: R2_* settings not set - POST /messbill will answer 503 until they are");
+            None
+        }
+        Err(e) => {
+            eprintln!("WARNING: {e} - POST /messbill will answer 503 until it is fixed");
+            None
+        }
+    };
     pdf::warm_up();
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
 
@@ -231,6 +271,7 @@ async fn main() {
         .with_state(AppState {
             data_file: data_file.clone(),
             api_token,
+            r2,
         });
 
     let addr = format!("0.0.0.0:{port}");

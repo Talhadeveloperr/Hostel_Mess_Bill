@@ -205,16 +205,6 @@ impl Bill {
     pub fn total_in_words(&self) -> String {
         format!("{} Only", amount_in_words(self.total()))
     }
-
-    /// File name for the PDF download.
-    pub fn file_name(&self) -> String {
-        let clean = |s: &str| -> String {
-            s.chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect()
-        };
-        format!("messbill_{}_{}.pdf", clean(&self.month), clean(&self.roll_no))
-    }
 }
 
 /// "billNo", "bill_no" and "Bill-No" all become "billno".
@@ -312,6 +302,17 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+}
+
+/// Current UTC time as (year, month, day, hour, minute, second).
+pub fn utc_now_parts() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86400));
+    let sod = secs.rem_euclid(86400) as u32;
+    (y, m, d, sod / 3600, (sod % 3600) / 60, sod % 60)
 }
 
 /// "09/12/2026 04:14 pm" in Pakistan time (UTC+5, no DST).

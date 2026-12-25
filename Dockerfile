@@ -4,7 +4,7 @@
 FROM rust:1-bookworm AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
-COPY main.rs messbill.rs pdf.rs ./
+COPY main.rs messbill.rs pdf.rs r2.rs ./
 COPY assets ./assets
 RUN cargo build --release --locked
 
