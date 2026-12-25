@@ -30,6 +30,8 @@ services:
     # Mount the folder (not the single file) so a replaced data.json is always picked up
     volumes:
       - ./data:/data:ro
+      # SQLite database: every request + every bill version. Keep this volume (it is your history).
+      - bill_state:/state
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
@@ -44,3 +46,6 @@ services:
 networks:
   backend:
     driver: bridge
+
+volumes:
+  bill_state:
