@@ -22,8 +22,9 @@ COPY --from=build /app/target/release/bill /usr/local/bin/bill
 RUN useradd --create-home appuser
 USER appuser
 
-# data.json / bills.json are NOT baked into the image; compose mounts ./data at /data
-ENV DATA_FILE=/data/data.json BILLS_FILE=/data/bills.json PORT=3000
+# data.json is NOT baked into the image; compose mounts ./data at /data
+# (the API_TOKEN secret comes from .env via docker-compose)
+ENV DATA_FILE=/data/data.json PORT=3000
 
 EXPOSE 3000
 

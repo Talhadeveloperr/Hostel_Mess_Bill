@@ -1,10 +1,11 @@
 # docker-compose.yml
 # Run on the server with:  docker compose build && docker compose up -d
 #
-# Put the data files in ./data (next to this file):
-#   data.json   - meal attendance  (/totals, /summary, /students)
-#   bills.json  - mess bills       (/messbill/{month}/{student}?pdf), see bills.example.json
-# To update them, just replace the file - no restart needed, they are re-read on every request.
+# Put the meal attendance file at ./data/data.json (/totals, /summary, /students).
+# To update it, just replace the file - no restart needed, it is re-read on every request.
+#
+# Create .env next to this file with the secret for POST /messbill (see .env.example):
+#   API_TOKEN=<your long random secret>
 
 services:
   bill_app:
@@ -16,9 +17,11 @@ services:
     container_name: bill-backend
     restart: always
 
+    # Secrets are read from .env on the server (not baked into the image)
+    env_file: .env
+
     environment:
       DATA_FILE: /data/data.json
-      BILLS_FILE: /data/bills.json
       PORT: "3000"
 
     ports:
