@@ -19,12 +19,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 
 COPY --from=build /app/target/release/bill /usr/local/bin/bill
 
-RUN useradd --create-home appuser
+RUN useradd --create-home appuser \
+    && mkdir /state && chown appuser /state
 USER appuser
 
 # data.json is NOT baked into the image; compose mounts ./data at /data
 # (the API_TOKEN secret comes from .env via docker-compose)
-ENV DATA_FILE=/data/data.json PORT=3000
+# /state holds the SQLite database (requests + bill versions): a writable volume, see docker-compose.yml
+ENV DATA_FILE=/data/data.json DATABASE_FILE=/state/bill.db PORT=3000
 
 EXPOSE 3000
 

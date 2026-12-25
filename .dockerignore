@@ -3,3 +3,4 @@ data
 .git
 *.pdf
 .env
+state
