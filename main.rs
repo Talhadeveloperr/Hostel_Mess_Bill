@@ -1,3 +1,4 @@
+mod batch;
 mod db;
 mod messbill;
 mod pdf;
@@ -30,9 +31,23 @@ struct AppState {
     r2: Option<Arc<r2::R2>>,
     /// Request log and bill versions.
     db: Arc<db::Db>,
-    /// Handles one bill request at a time, so two requests for the same student
-    /// cannot both pick the same version number.
-    bill_lock: Arc<tokio::sync::Mutex<()>>,
+    /// One lock per student and month, so two requests (or workers) for the same
+    /// student cannot both pick the same version number. Different students run in parallel.
+    student_locks: Arc<StudentLocks>,
+    /// Wakes the batch workers when a batch is submitted.
+    wake: Arc<tokio::sync::Notify>,
+    /// Largest number of students accepted in one batch.
+    batch_max: usize,
+}
+
+#[derive(Default)]
+struct StudentLocks(std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl StudentLocks {
+    fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(key.to_string()).or_default().clone()
+    }
 }
 
 const MEALS: [&str; 3] = ["breakfast", "lunch", "dinner"];
@@ -218,11 +233,13 @@ struct Fail {
     /// `invalid` (the caller's fault) or `failed` (ours).
     status: &'static str,
     student: Option<(String, String)>,
+    /// Worth trying again later (R2 or database trouble), as opposed to bad data.
+    retryable: bool,
 }
 
 impl Fail {
     fn invalid(http: StatusCode, message: String) -> Fail {
-        Fail { http, detail: message.clone(), message, status: "invalid", student: None }
+        Fail { http, detail: message.clone(), message, status: "invalid", student: None, retryable: false }
     }
     fn server(message: &str, detail: String, student: &(String, String)) -> Fail {
         Fail {
@@ -231,7 +248,20 @@ impl Fail {
             detail,
             status: "failed",
             student: Some(student.clone()),
+            retryable: true,
         }
+    }
+}
+
+/// Timeouts, 408, 429 and 5xx from R2 are temporary; other 4xx answers (bad credentials, ...) are not.
+fn r2_error_is_temporary(err: &str) -> bool {
+    match err
+        .strip_prefix("R2 answered ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|code| code.parse::<u16>().ok())
+    {
+        Some(code) => code == 408 || code == 429 || code >= 500,
+        None => true, // the request itself failed (network, timeout)
     }
 }
 
@@ -240,6 +270,8 @@ struct Done {
     month: String,
     roll_no: String,
     version: u32,
+    bill_no: u64,
+    total: i64,
     body: Value,
 }
 
@@ -258,7 +290,13 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
     }
     let form: HashMap<String, String> = serde_urlencoded::from_bytes(body)
         .map_err(|e| Fail::invalid(StatusCode::BAD_REQUEST, format!("invalid form body: {e}")))?;
-    let bill = messbill::Bill::from_form(&form)
+    make_bill(st, r2, &form).await
+}
+
+/// Makes (or finds) one student's bill from its form fields: the work behind both
+/// POST /messbill and the batch workers.
+async fn make_bill(st: &AppState, r2: &r2::R2, form: &HashMap<String, String>) -> Result<Done, Fail> {
+    let bill = messbill::Bill::from_form(form)
         .map_err(|errors| Fail::invalid(StatusCode::BAD_REQUEST, errors.join("\n")))?;
 
     // Same cleaned names as used in the bucket's folder structure.
@@ -266,7 +304,8 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
     let (month, roll) = (student.0.as_str(), student.1.as_str());
     let data = bill.fingerprint();
 
-    let _one_at_a_time = st.bill_lock.lock().await;
+    let student_lock = st.student_locks.get(&format!("{month}/{roll}"));
+    let _one_at_a_time = student_lock.lock().await;
     let db_error = |e: String| Fail::server("database error", e, &student);
 
     let latest = st.db.latest_bill(month, roll).map_err(db_error)?;
@@ -285,6 +324,8 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
             month: student.0.clone(),
             roll_no: student.1.clone(),
             version: last.version,
+            bill_no: bill.bill_no,
+            total: bill.total(),
             body: json!({
                 "changed": false,
                 "billNo": bill.bill_no,
@@ -298,13 +339,18 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
 
     // New student/month, or the data changed: make the next version.
     let version = latest.map_or(1, |l| l.version + 1);
-    let pdf = pdf::render(&bill);
+    // CPU work: keep it off the async threads so other requests and workers keep moving.
+    let for_pdf = bill.clone();
+    let pdf = tokio::task::spawn_blocking(move || pdf::render(&for_pdf))
+        .await
+        .map_err(|e| Fail::server("could not create the PDF", e.to_string(), &student))?;
     let uploaded = r2
         .upload(&bill.month, &bill.roll_no, pdf)
         .await
         .map_err(|e| Fail {
             http: StatusCode::BAD_GATEWAY,
             message: "could not store the bill in R2".to_string(),
+            retryable: r2_error_is_temporary(&e),
             detail: e,
             status: "failed",
             student: Some(student.clone()),
@@ -331,6 +377,8 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
         month: student.0.clone(),
         roll_no: student.1.clone(),
         version,
+        bill_no: bill.bill_no,
+        total: bill.total(),
         body: json!({
             "changed": true,
             "billNo": bill.bill_no,
@@ -378,6 +426,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// A whole number from the environment, kept between `min` and `max`.
+fn env_number(name: &str, default: usize, min: usize, max: usize) -> usize {
+    match env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(min, max),
+        None => default,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Load .env (if there is one) before reading any settings.
@@ -408,6 +464,16 @@ async fn main() {
     println!("database: {database_file}");
     pdf::warm_up();
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let workers = env_number("BATCH_WORKERS", 5, 1, 32);
+    let state = AppState {
+        data_file: data_file.clone(),
+        api_token,
+        r2,
+        db: Arc::new(db),
+        student_locks: Arc::new(StudentLocks::default()),
+        wake: Arc::new(tokio::sync::Notify::new()),
+        batch_max: env_number("BATCH_MAX", 2000, 1, 20_000),
+    };
 
     let app = Router::new()
         .route("/health", get(health))
@@ -419,13 +485,16 @@ async fn main() {
             "/messbill",
             post(messbill_create).layer(DefaultBodyLimit::max(64 * 1024)),
         )
-        .with_state(AppState {
-            data_file: data_file.clone(),
-            api_token,
-            r2,
-            db: Arc::new(db),
-            bill_lock: Arc::new(tokio::sync::Mutex::new(())),
-        });
+        .route(
+            "/messbill/batches",
+            post(batch::submit).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/messbill/batches/:id", get(batch::progress))
+        .route("/messbill/batches/:id/results", get(batch::results))
+        .route("/messbill/batches/:id/retry", post(batch::retry))
+        .with_state(state.clone());
+
+    batch::start_workers(&state, workers);
 
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)

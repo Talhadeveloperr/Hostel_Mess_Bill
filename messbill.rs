@@ -15,7 +15,7 @@ const MAX_AMOUNT: i64 = 100_000_000;
 // A bill, ready to print
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bill {
     pub month: String,
     pub roll_no: String,
