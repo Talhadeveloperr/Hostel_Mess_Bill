@@ -138,12 +138,16 @@ async fn students(State(st): State<AppState>) -> ApiResult {
 /// Body:    `application/x-www-form-urlencoded`, one key per bill field (see
 ///          `messbill::Bill::from_form`). "Generated at" is set by the server.
 ///
-/// * First request for a student and month: the PDF is created, uploaded to R2 as
-///   `messbill/<month>/<rollNo>v1.pdf` and stored in the database (201).
-/// * Same data again: nothing is generated or uploaded, the existing version and its
-///   URL are returned (200, `"changed": false`).
-/// * Changed data: a new version (v2, v3, ...) is created and uploaded (201). Older
-///   versions stay in the bucket and in the database.
+/// The bucket holds one PDF per student per month,
+/// `messbill/<month>/UOG_Boys_Hostels_Mess_Attendance_<month>_<rollNo>.pdf`, always the
+/// latest version. The version history (v1, v2, ...) is kept in the database.
+///
+/// * First request for a student and month: the PDF is created and uploaded, and
+///   version 1 is stored in the database (201).
+/// * Same data again: nothing is generated or uploaded, the current version is
+///   returned (200, `"changed": false`).
+/// * Changed data: the new PDF replaces the file in the bucket and the database gets
+///   a new version, v2, v3, ... (201).
 ///
 /// Response body (JSON): `changed`, `billNo`, `rollNo`, `total`, `generatedAt`, `version`.
 /// The document's URL is stored in the database (`bills.url`), not returned.
@@ -293,10 +297,10 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
     }
 
     // New student/month, or the data changed: make the next version.
-    let first_version = latest.map_or(1, |l| l.version + 1);
+    let version = latest.map_or(1, |l| l.version + 1);
     let pdf = pdf::render(&bill);
     let uploaded = r2
-        .upload_version(&bill.month, &bill.roll_no, first_version, pdf)
+        .upload(&bill.month, &bill.roll_no, pdf)
         .await
         .map_err(|e| Fail {
             http: StatusCode::BAD_GATEWAY,
@@ -310,7 +314,7 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
         .insert_bill(&db::NewBill {
             month,
             roll_no: roll,
-            version: uploaded.version,
+            version,
             data: &data,
             name: &bill.name,
             total: bill.total(),
@@ -320,20 +324,20 @@ async fn process_bill(st: &AppState, r2: &r2::R2, headers: &HeaderMap, body: &By
             url_expires_at: expires_at,
         })
         .map_err(|e| Fail::server("uploaded, but could not be saved in the database", e, &student))?;
-    println!("stored {} ({} request to R2)", uploaded.key, uploaded.requests);
+    println!("stored {} as version {version} (1 request to R2)", uploaded.key);
 
     Ok(Done {
         created: true,
         month: student.0.clone(),
         roll_no: student.1.clone(),
-        version: uploaded.version,
+        version,
         body: json!({
             "changed": true,
             "billNo": bill.bill_no,
             "rollNo": bill.roll_no,
             "total": bill.total(),
             "generatedAt": bill.generated_at,
-            "version": uploaded.version,
+            "version": version,
         }),
     })
 }

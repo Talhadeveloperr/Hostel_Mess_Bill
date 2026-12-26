@@ -2,17 +2,15 @@
 //!
 //! Requests are signed with AWS Signature V4 directly (no AWS SDK needed).
 //!
-//! One new bill version = exactly one request to R2 (a PutObject). The version
-//! number is decided by the caller (from the SQLite database), not by asking the
-//! bucket, and the URL handed back is computed locally (public URL, or a
-//! presigned link), so nothing else is sent to Cloudflare.
+//! One bill upload = exactly one request to R2 (a PutObject). The bucket keeps a
+//! single PDF per student per month, the latest version, always under the same name:
 //!
-//! The upload carries `If-None-Match: *`, so R2 refuses to overwrite an existing
-//! version. That can only happen if the database was lost; the upload then simply
-//! moves on to the next free version.
+//!   `messbill/<MONTH>/UOG_Boys_Hostels_Mess_Attendance_<MONTH>_<ROLL>.pdf`
 //!
-//! Layout in the bucket: `messbill/<MONTH>/<ROLL>v<N>.pdf`,
-//! e.g. `messbill/NOV_26/23021519-005v1.pdf`.
+//! A changed bill simply overwrites that file, so its URL never changes. The version
+//! history (v1, v2, ...) lives in the SQLite database, not in the bucket. The URL
+//! handed back is computed locally (public URL, or a presigned link), so nothing else
+//! is sent to Cloudflare.
 
 use std::env;
 
@@ -43,12 +41,9 @@ pub struct R2 {
 
 pub struct Uploaded {
     pub key: String,
-    pub version: u32,
     pub url: String,
     /// `Some` when `url` is a presigned link that expires, `None` for a public URL.
     pub url_expires_in: Option<u64>,
-    /// How many requests were sent to R2 for this document (1 normally).
-    pub requests: u32,
 }
 
 impl R2 {
@@ -110,30 +105,16 @@ impl R2 {
         &self.bucket
     }
 
-    /// Uploads `pdf` as `first_version` of this student's bill for the month, or the
-    /// next free version if that one already exists in the bucket.
-    pub async fn upload_version(
-        &self,
-        month: &str,
-        roll_no: &str,
-        first_version: u32,
-        pdf: Vec<u8>,
-    ) -> Result<Uploaded, String> {
-        let student = format!("{KEY_FOLDER}/{}/{}", safe_segment(month), safe_segment(roll_no));
-
-        let mut version = first_version;
-        let mut requests = 0;
-        let key = loop {
-            let key = format!("{student}v{version}.pdf");
-            requests += 1;
-            match self.put_new(&key, pdf.clone()).await? {
-                PutResult::Created => break key,
-                PutResult::AlreadyExists => version += 1,
-            }
-        };
-
+    /// Uploads `pdf` as this student's bill for the month, replacing the previous file.
+    pub async fn upload(&self, month: &str, roll_no: &str, pdf: Vec<u8>) -> Result<Uploaded, String> {
+        let key = object_key(month, roll_no);
+        let (status, body) = self.request("PUT", &key, pdf, &[("content-type", "application/pdf")]).await?;
+        if !status.is_success() {
+            let snippet: String = body.chars().take(300).collect();
+            return Err(format!("R2 answered {status}: {snippet}"));
+        }
         let (url, url_expires_in) = self.url_for(&key);
-        Ok(Uploaded { key, version, url, url_expires_in, requests })
+        Ok(Uploaded { key, url, url_expires_in })
     }
 
     /// Link to an uploaded document, computed locally (no request to R2): the public
@@ -142,21 +123,6 @@ impl R2 {
         match &self.public_url {
             Some(base) => (format!("{base}/{}", uri_encode(key, false)), None),
             None => (self.presigned_get(key), Some(PRESIGN_SECONDS)),
-        }
-    }
-
-    /// PutObject that never replaces an existing object.
-    async fn put_new(&self, key: &str, data: Vec<u8>) -> Result<PutResult, String> {
-        let (status, body) = self
-            .request("PUT", key, data, &[("content-type", "application/pdf"), ("if-none-match", "*")])
-            .await?;
-        match status {
-            s if s.is_success() => Ok(PutResult::Created),
-            reqwest::StatusCode::PRECONDITION_FAILED => Ok(PutResult::AlreadyExists),
-            s => {
-                let snippet: String = body.chars().take(300).collect();
-                Err(format!("R2 answered {s}: {snippet}"))
-            }
         }
     }
 
@@ -280,6 +246,12 @@ impl R2 {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Where a student's bill for a month lives in the bucket.
+pub fn object_key(month: &str, roll_no: &str) -> String {
+    let (month, roll) = (safe_segment(month), safe_segment(roll_no));
+    format!("{KEY_FOLDER}/{month}/UOG_Boys_Hostels_Mess_Attendance_{month}_{roll}.pdf")
+}
+
 /// Keeps `[A-Za-z0-9_-]`, replaces everything else (so values from the request
 /// can never add folders or odd characters to the object key).
 pub fn safe_segment(s: &str) -> String {
@@ -341,11 +313,6 @@ fn query_string(query: &[(String, String)]) -> String {
     }
 }
 
-enum PutResult {
-    Created,
-    AlreadyExists,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +347,17 @@ mod tests {
     fn encoding() {
         assert_eq!(uri_encode("messbill/NOV_26/23021519-005v1.pdf", false), "messbill/NOV_26/23021519-005v1.pdf");
         assert_eq!(uri_encode("a b/c", true), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn one_file_per_student_per_month() {
+        assert_eq!(
+            object_key("NOV_26", "23021519-005"),
+            "messbill/NOV_26/UOG_Boys_Hostels_Mess_Attendance_NOV_26_23021519-005.pdf"
+        );
+        // same student, same month -> same key, whatever the version
+        assert_eq!(object_key("NOV_26", "1"), object_key("NOV_26", "1"));
+        assert_ne!(object_key("NOV_26", "1"), object_key("DEC_26", "1"));
     }
 
     #[test]
